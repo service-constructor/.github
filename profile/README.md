@@ -69,75 +69,167 @@ written in both TypeScript and Go.
 - **Pluggable boundaries.** Auth, ledger, and the executor are replaceable
   interfaces, so integrators can wire in their own identity/settlement systems.
 
-## Cryptography & keys
+## Криптография и ключи
 
-The platform uses **two separate asymmetric key pairs per service**, for two
-different guarantees that flow in opposite directions. They are independent —
-signing is not encryption — and each service therefore holds **two private
-keys**. A third, unrelated key (the auth service's JWT secret) protects user
-sessions and is not part of the service key model.
+> Раздел на русском: подробная схема того, как в системе устроены ключи,
+> шифрование идентичности пользователя и подпись котировок.
 
-| Purpose | Algorithm | Private key holder | Public key holder | Guarantee |
-|---------|-----------|--------------------|-------------------|-----------|
-| **Quote / callback signing** | Ed25519 | the **service backend** | the **platform** (registry, under a `kid`) | *authenticity* — only the service could have issued this quote, and it wasn't altered in transit |
-| **User-id sealing** | X25519 (libsodium `crypto_box_seal`) | the **service backend** | the **wallet shell** (fetched from the registry) | *confidentiality + unforgeability* — only the service can open the user id, and the mini-app front-end cannot forge it |
+В платформе у **каждого сервиса две независимые асимметричные пары ключей** —
+для двух разных гарантий, которые действуют в противоположных направлениях.
+Подпись и шифрование — это разные задачи, поэтому каждый сервис хранит **два
+приватных ключа**. Отдельно существует третий, не связанный с этим ключ —
+секрет JWT сервиса `auth`, которым защищаются пользовательские сессии; он не
+входит в модель ключей сервиса.
 
-The wallet shell holds **no service key of its own**: it only seals with each
-service's *public* X25519 key. Identity originates from the user's session in
-the shell BFF, not from a shell-held private key.
+| Задача | Алгоритм | Приватный ключ у | Публичный ключ у | Гарантия |
+|--------|----------|------------------|------------------|----------|
+| **Подпись котировки / колбэка** | Ed25519 | **бэкенда сервиса** | **платформы** (в реестре, под `kid`) | *подлинность* — котировку выпустил именно сервис, и её не изменили по пути |
+| **Шифрование userId** | X25519 (libsodium `crypto_box_seal`) | **бэкенда сервиса** | **бэкенда кошелька (shell BFF)** — берёт из реестра | *конфиденциальность + невозможность подделки* — открыть userId может только сервис, а фронт мини-аппа не может его подделать |
 
-### Flow 1 — encrypted identity (X25519 sealed box)
+Ключевая идея по идентичности: **бэкенд кошелька шифрует userId публичным
+ключом сервиса; шифртекст передаётся в мини-апп; бэкенд мини-аппа расшифровывает
+его своим приватным ключом.** У самого кошелька **своей пары ключей нет** — он
+только шифрует чужим (сервисным) публичным ключом. Личность пользователя берётся
+из его сессии в shell BFF, а не из какого-либо приватного ключа кошелька.
 
-The mini-app front-end runs inside an iframe and is untrusted, so the user id is
-never handed to it in a form it can tamper with.
+### Общая карта: кто чем владеет
 
-1. The shell BFF resolves the authenticated user from the session (`/v1/auth/me`).
-2. It fetches the target service's **public** X25519 key from the platform
-   registry (`GET /v1/services/{id}/info` → `encryptionPublicKey`).
-3. It seals the user id to that key with `crypto_box_seal` (an *anonymous*
-   sealed box — ephemeral sender, no signature) and hands the mini-app both a
-   plaintext `userId` (display hint only, **not** to be trusted) and the sealed
-   `encUserId`.
-4. The mini-app forwards `encUserId` to **its own backend**, which opens it with
-   its **private** X25519 key (`crypto_box_seal_open` / Go `box.OpenAnonymous`).
-   A forged ciphertext, or one sealed to a different key, fails to open and is
-   rejected.
+```
+                       РЕЕСТР ПЛАТФОРМЫ (engine)
+                 ┌───────────────────────────────────┐
+                 │  на каждый сервис хранит ПУБЛИЧНЫЕ: │
+                 │   • Ed25519 pub  (PublicKeys[kid]) │
+                 │   • X25519  pub  (EncryptionPublicKey) │
+                 └───────────────────────────────────┘
+                    ▲ публикуются                 │ shell берёт
+                    │ при регистрации             │ X25519 pub отсюда
+                    │ сервиса                     ▼
+   ┌────────────────────────┐            ┌────────────────────────┐
+   │   БЭКЕНД СЕРВИСА        │            │  БЭКЕНД КОШЕЛЬКА (shell)│
+   │  ПРИВАТНЫЕ ключи:       │            │  своих ключей НЕТ       │
+   │   • Ed25519 priv (подпись)          │  (только шифрует чужим  │
+   │   • X25519  priv (расшифровка)      │   публичным X25519)     │
+   └────────────────────────┘            └────────────────────────┘
+```
 
-The front-end cannot read or forge the identity; only the service backend
-learns the trusted user id.
+### Поток 1 — зашифрованная идентичность (X25519, sealed box)
 
-### Flow 2 — signed quote (Ed25519)
+Фронт мини-аппа работает внутри iframe и **не является доверенной средой**,
+поэтому userId никогда не передаётся ему в виде, который можно подменить.
 
-1. The service backend builds a quote and signs the canonical bytes (the quote
-   with `sig` blanked) with its **private** Ed25519 key, stamping `kid` + `sig`.
-2. The platform verifies the signature with the service's **public** Ed25519 key
-   (selected by `kid`) before moving any money. A tampered `amount` breaks the
-   signature and the payment is refused. The same key signs the async
-   finalization `Callback`.
+```
+ ПОЛЬЗОВАТЕЛЬ                                              СЕРВИС
+    │  открывает мини-апп                                    ▲
+    ▼                                                        │
+┌──────────────┐  ① кто это? (сессия)   ┌──────────────┐     │
+│  ФРОНТ SHELL │───────────────────────►│   auth /me   │     │
+│   (React)    │◄───────────────────────│  userId=U123 │     │
+└──────┬───────┘                        └──────────────┘     │
+       │ POST /api/open-service {serviceId}                  │
+       ▼                                                     │
+┌──────────────────────────────────────────┐                │
+│        БЭКЕНД КОШЕЛЬКА (shell BFF)         │                │
+│                                           │  ② берёт X25519 pub сервиса
+│  ② GET /v1/services/{id}/info ────────────┼──► encryptionPublicKey
+│                                           │                │
+│  ③ sealed = crypto_box_seal(              │                │
+│         "U123",  X25519_pub_сервиса )     │   ШИФРУЕТ публичным
+│     encUserId = base64(sealed)            │   ключом СЕРВИСА
+└──────┬────────────────────────────────────┘                │
+       │  ④ отдаёт фронту: { userId:"U123" (подсказка),       │
+       │                    encUserId:"<шифртекст>" }         │
+       ▼                                                     │
+┌──────────────┐   getContext (postMessage bridge)           │
+│  ФРОНТ SHELL │──────────────────────────────────┐          │
+└──────────────┘                                  ▼          │
+                                        ┌────────────────────┐│
+                                        │  ФРОНТ МИНИ-АППА    ││
+                                        │  (внутри iframe)   ││
+                                        │  видит encUserId,  ││
+                                        │  но открыть НЕ может││
+                                        └─────────┬──────────┘│
+                                                  │ ⑤ POST /decrypt-user
+                                                  ▼ { encUserId }
+                                        ┌────────────────────┐│
+                                        │  БЭКЕНД МИНИ-АППА   │┘
+                                        │  ⑥ crypto_box_seal_open(
+                                        │       encUserId,
+                                        │       X25519_priv_сервиса )
+                                        │   РАСШИФРОВЫВАЕТ своим
+                                        │   ПРИВАТНЫМ ключом → "U123"
+                                        └────────────────────┘
+```
 
-### Where the private keys live
+Пошагово:
 
-Both key pairs are loaded on startup from an inline env var (preferred for
-deploys) or a file on disk, and are **auto-generated on first run** if absent.
-The conventions are identical across all reference services (Go and TS):
+1. **Бэкенд кошелька** определяет пользователя по сессии (httpOnly-cookie),
+   запрашивая `/v1/auth/me` → авторитетный `userId`.
+2. Берёт **публичный** X25519-ключ нужного сервиса из реестра платформы
+   (`GET /v1/services/{id}/info` → `encryptionPublicKey`).
+3. **Шифрует** `userId` этим ключом через `crypto_box_seal` — это *анонимный*
+   sealed box (эфемерный отправитель, без подписи). Результат — `encUserId`.
+4. Отдаёт фронту кошелька, тот прокидывает мини-аппу через bridge (`getContext`)
+   **два** поля:
+   - `userId` — открытый, **только для отображения**, доверять нельзя;
+   - `encUserId` — зашифрованный, доверенный, но **фронт его прочитать не может**
+     (у фронта нет приватного ключа).
+5. **Мини-апп передаёт `encUserId` своему бэкенду** (`POST /decrypt-user`).
+6. **Бэкенд мини-аппа расшифровывает** его своим **приватным** X25519-ключом
+   (`crypto_box_seal_open` в TS / `box.OpenAnonymous` в Go) и получает настоящий
+   `userId`. Подделанный шифртекст (или запечатанный под чужой ключ) не
+   открывается и отвергается.
 
-| | Ed25519 (signing) | X25519 (sealing) |
+Итог: фронт **не может ни прочитать, ни подделать** идентичность; доверенный
+userId узнаёт только бэкенд сервиса, расшифровав его.
+
+### Поток 2 — подписанная котировка (Ed25519)
+
+Обратное направление: здесь **сервис доказывает платформе**, что цена настоящая.
+
+```
+┌────────────────────┐  ① строит quote и подписывает          ┌──────────────┐
+│  БЭКЕНД МИНИ-АППА   │     каноничные байты (sig="")           │  ПЛАТФОРМА    │
+│                    │     ПРИВАТНЫМ Ed25519 → kid + sig        │   (engine)   │
+│  signQuote(...)    │────────────────────────────────────────►│              │
+│                    │        { amount, userId, …, kid, sig }   │  ② verify    │
+└────────────────────┘                                         │  ПУБЛИЧНЫМ    │
+                                                               │  Ed25519 по   │
+   если amount подменили ─► подпись не сходится ─► оплата ✗    │  kid из реестра
+                                                               │  ok ─► двигает │
+                                                               │  деньги        │
+                                                               └──────────────┘
+```
+
+1. Бэкенд сервиса строит котировку, обнуляет `sig`, маршалит в каноничные
+   байты и подписывает **приватным** Ed25519, проставляя `kid` + `sig`.
+2. Платформа проверяет подпись **публичным** Ed25519 сервиса (выбирается по
+   `kid`) до любого движения денег. Подмена, например, `amount` ломает подпись —
+   оплата отклоняется. Тем же ключом подписывается асинхронный `Callback`
+   (финализация заказа).
+
+### Где лежат приватные ключи
+
+Обе пары ключей загружаются при старте либо из inline-переменной окружения
+(предпочтительно для деплоя), либо из файла на диске, и **автогенерируются при
+первом запуске**, если отсутствуют. Соглашения одинаковы во всех референсных
+сервисах (Go и TS):
+
+| | Ed25519 (подпись) | X25519 (шифрование) |
 |---|---|---|
 | Inline env | `PRIVATE_KEY_PEM` | `ENC_PRIVATE_KEY_B64` |
-| File path env | `PRIVATE_KEY_PATH` (default `keys/service.private.pem`) | `ENC_PRIVATE_KEY_PATH` (default `keys/enc.private.key`) |
-| On-disk format | PKCS#8 PEM | raw 32-byte key, standard base64 |
-| Key id env | `SERVICE_KID` (e.g. `coffee-svc-key-1`) | — (no rotation id) |
+| Путь к файлу (env) | `PRIVATE_KEY_PATH` (по умолч. `keys/service.private.pem`) | `ENC_PRIVATE_KEY_PATH` (по умолч. `keys/enc.private.key`) |
+| Формат на диске | PKCS#8 PEM | сырые 32 байта, стандартный base64 |
+| Идентификатор ключа | `SERVICE_KID` (напр. `coffee-svc-key-1`) | — (без id ротации) |
 
-Private key files are written with `0600` permissions. The matching **public**
-keys are published to the platform registry when the service registers: the
-Ed25519 public key under `PublicKeys[].kid`, and the X25519 public key as
-`EncryptionPublicKey`. Go and TS services are byte-compatible on both
-constructions, so a mini-app written in either language speaks the same wire
-protocol.
+Файлы приватных ключей пишутся с правами `0600`. Соответствующие **публичные**
+ключи публикуются в реестр платформы при регистрации сервиса: Ed25519 — под
+`PublicKeys[].kid`, X25519 — как `EncryptionPublicKey`. Go- и TS-сервисы
+байт-совместимы в обеих конструкциях, поэтому мини-апп на любом из языков
+говорит на одном и том же протоколе.
 
-Reference services using this exact model: `example-coffee-service` (Go),
-`vpn-service` (Go), `telegram-stars-service` (Go), and `example-image-service`
-(TS).
+Референсные сервисы, использующие ровно эту модель: `example-coffee-service`
+(Go), `vpn-service` (Go), `telegram-stars-service` (Go) и
+`example-image-service` (TS).
 
 ## Getting started
 
