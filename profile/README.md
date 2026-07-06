@@ -69,6 +69,76 @@ written in both TypeScript and Go.
 - **Pluggable boundaries.** Auth, ledger, and the executor are replaceable
   interfaces, so integrators can wire in their own identity/settlement systems.
 
+## Cryptography & keys
+
+The platform uses **two separate asymmetric key pairs per service**, for two
+different guarantees that flow in opposite directions. They are independent —
+signing is not encryption — and each service therefore holds **two private
+keys**. A third, unrelated key (the auth service's JWT secret) protects user
+sessions and is not part of the service key model.
+
+| Purpose | Algorithm | Private key holder | Public key holder | Guarantee |
+|---------|-----------|--------------------|-------------------|-----------|
+| **Quote / callback signing** | Ed25519 | the **service backend** | the **platform** (registry, under a `kid`) | *authenticity* — only the service could have issued this quote, and it wasn't altered in transit |
+| **User-id sealing** | X25519 (libsodium `crypto_box_seal`) | the **service backend** | the **wallet shell** (fetched from the registry) | *confidentiality + unforgeability* — only the service can open the user id, and the mini-app front-end cannot forge it |
+
+The wallet shell holds **no service key of its own**: it only seals with each
+service's *public* X25519 key. Identity originates from the user's session in
+the shell BFF, not from a shell-held private key.
+
+### Flow 1 — encrypted identity (X25519 sealed box)
+
+The mini-app front-end runs inside an iframe and is untrusted, so the user id is
+never handed to it in a form it can tamper with.
+
+1. The shell BFF resolves the authenticated user from the session (`/v1/auth/me`).
+2. It fetches the target service's **public** X25519 key from the platform
+   registry (`GET /v1/services/{id}/info` → `encryptionPublicKey`).
+3. It seals the user id to that key with `crypto_box_seal` (an *anonymous*
+   sealed box — ephemeral sender, no signature) and hands the mini-app both a
+   plaintext `userId` (display hint only, **not** to be trusted) and the sealed
+   `encUserId`.
+4. The mini-app forwards `encUserId` to **its own backend**, which opens it with
+   its **private** X25519 key (`crypto_box_seal_open` / Go `box.OpenAnonymous`).
+   A forged ciphertext, or one sealed to a different key, fails to open and is
+   rejected.
+
+The front-end cannot read or forge the identity; only the service backend
+learns the trusted user id.
+
+### Flow 2 — signed quote (Ed25519)
+
+1. The service backend builds a quote and signs the canonical bytes (the quote
+   with `sig` blanked) with its **private** Ed25519 key, stamping `kid` + `sig`.
+2. The platform verifies the signature with the service's **public** Ed25519 key
+   (selected by `kid`) before moving any money. A tampered `amount` breaks the
+   signature and the payment is refused. The same key signs the async
+   finalization `Callback`.
+
+### Where the private keys live
+
+Both key pairs are loaded on startup from an inline env var (preferred for
+deploys) or a file on disk, and are **auto-generated on first run** if absent.
+The conventions are identical across all reference services (Go and TS):
+
+| | Ed25519 (signing) | X25519 (sealing) |
+|---|---|---|
+| Inline env | `PRIVATE_KEY_PEM` | `ENC_PRIVATE_KEY_B64` |
+| File path env | `PRIVATE_KEY_PATH` (default `keys/service.private.pem`) | `ENC_PRIVATE_KEY_PATH` (default `keys/enc.private.key`) |
+| On-disk format | PKCS#8 PEM | raw 32-byte key, standard base64 |
+| Key id env | `SERVICE_KID` (e.g. `coffee-svc-key-1`) | — (no rotation id) |
+
+Private key files are written with `0600` permissions. The matching **public**
+keys are published to the platform registry when the service registers: the
+Ed25519 public key under `PublicKeys[].kid`, and the X25519 public key as
+`EncryptionPublicKey`. Go and TS services are byte-compatible on both
+constructions, so a mini-app written in either language speaks the same wire
+protocol.
+
+Reference services using this exact model: `example-coffee-service` (Go),
+`vpn-service` (Go), `telegram-stars-service` (Go), and `example-image-service`
+(TS).
+
 ## Getting started
 
 Each repo has its own README with run instructions. A typical local stack:
